@@ -96,6 +96,21 @@ class SamplingParams:
 
 
 @dataclass
+class ContextCacheParams:
+    """Cross-request context-cache allocation for one trusted runtime.
+
+    ``retain_generated_tokens`` publishes decoded tokens as reusable endpoints.
+    Leave it disabled when callers resubmit complete conversation histories.
+    """
+
+    enabled: bool = False
+    max_records: int = 1024
+    recurrent_snapshot_pool_bytes: int = 0
+    partial_kv_snapshot_pool_bytes: int = 0
+    retain_generated_tokens: bool = False
+
+
+@dataclass
 class LogprobEntry:
     """One top-K log-probability entry for a single generated token.
 
@@ -600,6 +615,7 @@ class LLM:
         talker_engine_dir: str = "",
         code_predictor_engine_dir: str = "",
         code2wav_engine_dir: str = "",
+        context_cache: Optional[ContextCacheParams] = None,
     ):
         sources = sum(bool(s) for s in (model, onnx_dir, engine_dir))
         if sources != 1:
@@ -634,6 +650,17 @@ class LLM:
         self._max_input_len = max_input_len
         self._max_batch_size = max_batch_size
         self._max_kv_cache_capacity = max_kv_cache_capacity
+        self._context_cache = context_cache or ContextCacheParams()
+        if self._context_cache.max_records < 0:
+            raise ValueError("context_cache.max_records must be non-negative")
+        if self._context_cache.recurrent_snapshot_pool_bytes < 0:
+            raise ValueError(
+                "context_cache.recurrent_snapshot_pool_bytes must be non-negative"
+            )
+        if self._context_cache.partial_kv_snapshot_pool_bytes < 0:
+            raise ValueError(
+                "context_cache.partial_kv_snapshot_pool_bytes must be non-negative"
+            )
         self._tool_template_formatter: Optional[
             ToolChatTemplateFormatter] = None
 
@@ -872,6 +899,15 @@ class LLM:
     def _load_runtime(self) -> None:
         """Load the C++ runtime from engine directories."""
         self._rt = _import_runtime()
+        context_cache = self._rt.ContextCacheConfig()
+        context_cache.enabled = self._context_cache.enabled
+        context_cache.max_records = self._context_cache.max_records
+        context_cache.recurrent_snapshot_pool_bytes = (
+            self._context_cache.recurrent_snapshot_pool_bytes
+        )
+        context_cache.partial_kv_snapshot_pool_bytes = (
+            self._context_cache.partial_kv_snapshot_pool_bytes
+        )
         logger.info("Loading TensorRT engine from %s ...", self._engine_dir)
         if self._multimodal_engine_dir:
             logger.info("Loading visual engine from %s ...",
@@ -891,12 +927,14 @@ class LLM:
                 self._draft_top_k,
                 self._draft_step,
                 self._verify_tree_size,
+                context_cache,
             )
         else:
             self._runtime = self._rt.LLMRuntime(
                 self._engine_dir,
                 self._multimodal_engine_dir,
                 {},
+                context_cache,
             )
         self._runtime.capture_decoding_cuda_graph()
         self._load_omni_runtime()
@@ -1394,6 +1432,11 @@ class LLM:
         request.enable_thinking = params.enable_thinking
         request.disable_spec_decode = params.disable_spec_decode
         request.num_logprobs = params.num_logprobs
+        if (self._context_cache.enabled
+                and not self._context_cache.retain_generated_tokens):
+            request.context_cache_commit_policy = (
+                self._rt.ContextCacheCommitPolicy.PREFILL_STATE_ONLY
+            )
         return request
 
     def _parse_generation_output(

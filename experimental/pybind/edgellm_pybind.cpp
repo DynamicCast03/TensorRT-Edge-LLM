@@ -239,21 +239,23 @@ class PyLLMRuntime
 public:
     //! Vanilla constructor (no speculative decoding).
     PyLLMRuntime(std::string const& engineDir, std::string const& multimodalEngineDir,
-        std::unordered_map<std::string, std::string> const& loraWeightsMap)
+        std::unordered_map<std::string, std::string> const& loraWeightsMap,
+        ContextCacheConfig const& contextCacheConfig)
     {
         mPluginHandle = loadEdgellmPluginLib();
-        mRuntime = std::make_unique<LLMInferenceRuntime>(engineDir, multimodalEngineDir, loraWeightsMap, mStream.get());
+        mRuntime = std::make_unique<LLMInferenceRuntime>(
+            engineDir, multimodalEngineDir, loraWeightsMap, mStream.get(), contextCacheConfig);
     }
 
     //! Eagle speculative decoding constructor.
     PyLLMRuntime(std::string const& engineDir, std::string const& multimodalEngineDir,
         std::unordered_map<std::string, std::string> const& loraWeightsMap, int32_t draftTopK, int32_t draftStep,
-        int32_t verifyTreeSize)
+        int32_t verifyTreeSize, ContextCacheConfig const& contextCacheConfig)
     {
         mPluginHandle = loadEdgellmPluginLib();
         SpecDecodeDraftingConfig draftingConfig{draftTopK, draftStep, verifyTreeSize};
         mRuntime = std::make_unique<LLMInferenceRuntime>(
-            engineDir, multimodalEngineDir, loraWeightsMap, draftingConfig, mStream.get());
+            engineDir, multimodalEngineDir, loraWeightsMap, draftingConfig, mStream.get(), contextCacheConfig);
     }
 
     LLMGenerationResponse handleRequest(LLMGenerationRequest const& request)
@@ -771,6 +773,17 @@ PYBIND11_MODULE(_edgellm_runtime, m)
         .def_readwrite("codec_chunk_frames", &OmniAudioParams::codecChunkFrames)
         .def_readwrite("talker_prefill_threshold", &OmniAudioParams::talkerPrefillThreshold);
 
+    py::class_<ContextCacheConfig>(m, "ContextCacheConfig")
+        .def(py::init<>())
+        .def_readwrite("enabled", &ContextCacheConfig::enabled)
+        .def_readwrite("max_records", &ContextCacheConfig::maxRecords)
+        .def_readwrite("recurrent_snapshot_pool_bytes", &ContextCacheConfig::recurrentSnapshotPoolBytes)
+        .def_readwrite("partial_kv_snapshot_pool_bytes", &ContextCacheConfig::partialKvSnapshotPoolBytes);
+
+    py::enum_<ContextCacheCommitPolicy>(m, "ContextCacheCommitPolicy")
+        .value("INCLUDING_GENERATED_TOKENS", ContextCacheCommitPolicy::kIncludingGeneratedTokens)
+        .value("PREFILL_STATE_ONLY", ContextCacheCommitPolicy::kPrefillStateOnly);
+
     // ========================================================================
     // Request / Response (continued)
     // ========================================================================
@@ -789,7 +802,8 @@ PYBIND11_MODULE(_edgellm_runtime, m)
         .def_readwrite("enable_thinking", &LLMGenerationRequest::enableThinking)
         .def_readwrite("disable_spec_decode", &LLMGenerationRequest::disableSpecDecode)
         .def_readwrite("stream_channels", &LLMGenerationRequest::streamChannels)
-        .def_readwrite("num_logprobs", &LLMGenerationRequest::numLogprobs);
+        .def_readwrite("num_logprobs", &LLMGenerationRequest::numLogprobs)
+        .def_readwrite("context_cache_commit_policy", &LLMGenerationRequest::contextCacheCommitPolicy);
 
     py::class_<LLMGenerationResponse>(m, "LLMGenerationResponse")
         .def(py::init<>())
@@ -804,15 +818,16 @@ PYBIND11_MODULE(_edgellm_runtime, m)
     // ========================================================================
     py::class_<PyLLMRuntime>(m, "LLMRuntime",
         "Unified LLM inference runtime. Supports both vanilla decoding and Eagle speculative decoding.")
-        .def(py::init<std::string const&, std::string const&, std::unordered_map<std::string, std::string> const&>(),
+        .def(py::init<std::string const&, std::string const&, std::unordered_map<std::string, std::string> const&,
+                 ContextCacheConfig const&>(),
             py::arg("engine_dir"), py::arg("multimodal_engine_dir") = "",
             py::arg("lora_weights_map") = std::unordered_map<std::string, std::string>{},
-            "Construct for vanilla (non-speculative) decoding")
+            py::arg("context_cache_config") = ContextCacheConfig{}, "Construct for vanilla (non-speculative) decoding")
         .def(py::init<std::string const&, std::string const&, std::unordered_map<std::string, std::string> const&,
-                 int32_t, int32_t, int32_t>(),
+                 int32_t, int32_t, int32_t, ContextCacheConfig const&>(),
             py::arg("engine_dir"), py::arg("multimodal_engine_dir"), py::arg("lora_weights_map"),
             py::arg("draft_top_k"), py::arg("draft_step"), py::arg("verify_tree_size"),
-            "Construct for Eagle speculative decoding")
+            py::arg("context_cache_config") = ContextCacheConfig{}, "Construct for Eagle speculative decoding")
         .def("handle_request", &PyLLMRuntime::handleRequest, py::arg("request"),
             py::call_guard<py::gil_scoped_release>(), "Process a generation request and return the response")
         .def("load_omni", &PyLLMRuntime::loadOmni, py::arg("talker_engine_dir"), py::arg("code_predictor_engine_dir"),
