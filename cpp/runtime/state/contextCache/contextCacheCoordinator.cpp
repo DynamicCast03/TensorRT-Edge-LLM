@@ -159,12 +159,21 @@ BlockHash hashRequestExactPrefix(int32_t const* tokens, size_t tokenCount, Block
               tokens, static_cast<int32_t>(tokenCount), fullBlockHashes, extras, perPositionMediaHash);
 }
 
-//! Trim trailing reused pages from a vanilla reuse plan when media tokens span across the reuse boundary.
+bool mediaRunSpansBoundary(Hash128 const* perPositionMediaHash, size_t tokenCount, int32_t boundary)
+{
+    if (perPositionMediaHash == nullptr || boundary <= 0 || static_cast<size_t>(boundary) >= tokenCount)
+    {
+        return false;
+    }
+    Hash128 const kZERO{};
+    return perPositionMediaHash[boundary - 1] != kZERO && perPositionMediaHash[boundary] != kZERO;
+}
+
+//! Trim trailing reused pages when media tokens span across the materialized page boundary.
 //!
 //! Without an encoder embedding cache, the runtime cannot slice cached ViT/audio embeddings to provide only the
-//! suffix portion. If the reuse boundary falls inside a contiguous media run, the suffix would contain media
-//! placeholders whose embedding indices don't start at zero in the full encoder output. This trims back until
-//! the boundary no longer splits a media run.
+//! suffix portion. Hybrid plans are excluded because their materialized boundary is the exact recurrent and
+//! partial-KV checkpoint rather than the end of the last complete KV page.
 void trimMediaBoundaryPages(ReusePlan& plan, Hash128 const* perPositionMediaHash, size_t tokenCount)
 {
     if (perPositionMediaHash == nullptr || plan.basePageBindings.empty())
@@ -173,20 +182,11 @@ void trimMediaBoundaryPages(ReusePlan& plan, Hash128 const* perPositionMediaHash
     }
 
     int32_t const pageSize = kTOKENS_PER_PAGE;
-    Hash128 const kZERO{};
-
     while (!plan.basePageBindings.empty())
     {
         int32_t const reuseLen = static_cast<int32_t>(plan.basePageBindings.size()) * pageSize;
-        // Check if the token at the reuse boundary (first suffix token) is a media token.
-        bool const suffixStartsWithMedia
-            = static_cast<size_t>(reuseLen) < tokenCount && perPositionMediaHash[reuseLen] != kZERO;
-        // Check if the last token of the last reused page is a media token.
-        bool const lastReusedIsMedia = reuseLen > 0 && perPositionMediaHash[reuseLen - 1] != kZERO;
-
-        if (suffixStartsWithMedia && lastReusedIsMedia)
+        if (mediaRunSpansBoundary(perPositionMediaHash, tokenCount, reuseLen))
         {
-            // Media run spans across the reuse boundary — trim the last page.
             plan.basePageBindings.pop_back();
             plan.matchedBlockHashes.pop_back();
         }
@@ -498,9 +498,12 @@ ContextCacheCoordinator::AcquireSequenceResult ContextCacheCoordinator::acquireS
         hybridCandidates.reserve(candidateLengths.size());
         for (int32_t const candidateLength : candidateLengths)
         {
-            hybridCandidates.push_back(HybridCheckpointCandidate{candidateLength,
-                hashHybridCandidatePrefix(
-                    admission.tokenIds.data(), candidateLength, hashes, admission.keyExtras, mediaHashPtr)});
+            if (!mediaRunSpansBoundary(mediaHashPtr, admission.tokenIds.size(), candidateLength))
+            {
+                hybridCandidates.push_back(HybridCheckpointCandidate{candidateLength,
+                    hashHybridCandidatePrefix(
+                        admission.tokenIds.data(), candidateLength, hashes, admission.keyExtras, mediaHashPtr)});
+            }
         }
     }
     auto acquire = [&](ContextCacheLookupPolicy policy) {
@@ -531,7 +534,8 @@ ContextCacheCoordinator::AcquireSequenceResult ContextCacheCoordinator::acquireS
     // When media-aware hashing is active, trim trailing reused pages that would split a contiguous media run
     // across the reuse boundary. Without an encoder embedding cache, the runtime cannot supply correctly-offset
     // embeddings for partial media context in the suffix.
-    if (!admission.perPositionMediaHash.empty() && acquired.plan.reuseTokenLength > 0)
+    if (!admission.perPositionMediaHash.empty() && acquired.plan.mode != ReusePlanMode::kHybrid
+        && acquired.plan.reuseTokenLength > 0)
     {
         trimMediaBoundaryPages(acquired.plan, admission.perPositionMediaHash.data(), admission.tokenIds.size());
     }

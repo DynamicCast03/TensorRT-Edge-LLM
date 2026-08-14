@@ -44,12 +44,20 @@ namespace
 
 constexpr int32_t kMAX_BATCH{2};
 constexpr int32_t kMAX_SEQUENCE_LENGTH{512};
+constexpr Hash128 kMEDIA_HASH{0x1112131415161718ULL, 0x2122232425262728ULL};
 
 std::vector<int32_t> makeTokens(int32_t count)
 {
     std::vector<int32_t> tokens(static_cast<size_t>(count));
     std::iota(tokens.begin(), tokens.end(), 1);
     return tokens;
+}
+
+std::vector<Hash128> makeMediaHashes(int32_t count, int32_t start, int32_t end)
+{
+    std::vector<Hash128> hashes(static_cast<size_t>(count));
+    std::fill(hashes.begin() + start, hashes.begin() + end, kMEDIA_HASH);
+    return hashes;
 }
 
 LLMEngineConfig makeHybridEngineConfig()
@@ -168,10 +176,12 @@ protected:
         createCoordinator();
     }
 
-    ContextCacheCoordinator::AdmissionResult begin(std::vector<int32_t> tokens, BlockKeyExtras keyExtras = {})
+    ContextCacheCoordinator::AdmissionResult begin(
+        std::vector<int32_t> tokens, BlockKeyExtras keyExtras = {}, std::vector<Hash128> perPositionMediaHash = {})
     {
         ContextCacheBatchAdmission admission;
-        admission.sequences.push_back(ContextCacheSequenceAdmission{std::move(tokens), std::move(keyExtras)});
+        admission.sequences.push_back(
+            ContextCacheSequenceAdmission{std::move(tokens), std::move(keyExtras), std::move(perPositionMediaHash)});
         ContextCacheCoordinator::BeginRequestResult result = mCoordinator->beginRequest(admission, mStream);
         EXPECT_EQ(result.status, ContextCacheCoordinatorStatus::kOk);
         EXPECT_TRUE(result.admission.has_value());
@@ -314,6 +324,42 @@ TEST_F(ContextCacheHybridCoordinatorTests, CandidateHashMatchesPublishedAlignedA
             metricsBeforeConsumer.matchedTokens + static_cast<uint64_t>(checkpointLength));
         EXPECT_EQ(mCoordinator->finish(consumer.request), ContextCacheCoordinatorStatus::kOk);
     }
+}
+
+TEST_F(ContextCacheHybridCoordinatorTests, MediaCheckpointUsesItsExactBoundary)
+{
+    constexpr int32_t kCheckpointLength{kTOKENS_PER_PAGE + 2};
+    constexpr int32_t kMediaStart{kTOKENS_PER_PAGE - 8};
+
+    auto producer
+        = begin(makeTokens(kCheckpointLength), {}, makeMediaHashes(kCheckpointLength, kMediaStart, kCheckpointLength));
+    ASSERT_EQ(mCoordinator->preparePrefill(producer.request), ContextCacheCoordinatorStatus::kOk);
+    publishPrefill(producer, kCheckpointLength, 9001);
+    ASSERT_EQ(mCoordinator->finish(producer.request), ContextCacheCoordinatorStatus::kOk);
+
+    constexpr int32_t kConsumerLength{kCheckpointLength + 1};
+    auto consumer
+        = begin(makeTokens(kConsumerLength), {}, makeMediaHashes(kConsumerLength, kMediaStart, kCheckpointLength));
+    EXPECT_EQ(consumer.prefillStarts, std::vector<int32_t>{kCheckpointLength});
+    EXPECT_EQ(mCoordinator->finish(consumer.request), ContextCacheCoordinatorStatus::kOk);
+}
+
+TEST_F(ContextCacheHybridCoordinatorTests, MediaCheckpointInsideRunIsNotReusable)
+{
+    constexpr int32_t kCheckpointLength{kTOKENS_PER_PAGE + 2};
+    constexpr int32_t kMediaStart{kTOKENS_PER_PAGE - 8};
+
+    auto producer
+        = begin(makeTokens(kCheckpointLength), {}, makeMediaHashes(kCheckpointLength, kMediaStart, kCheckpointLength));
+    ASSERT_EQ(mCoordinator->preparePrefill(producer.request), ContextCacheCoordinatorStatus::kOk);
+    publishPrefill(producer, kCheckpointLength, 9001);
+    ASSERT_EQ(mCoordinator->finish(producer.request), ContextCacheCoordinatorStatus::kOk);
+
+    constexpr int32_t kConsumerLength{kCheckpointLength + 1};
+    auto consumer
+        = begin(makeTokens(kConsumerLength), {}, makeMediaHashes(kConsumerLength, kMediaStart, kConsumerLength));
+    EXPECT_EQ(consumer.prefillStarts, std::vector<int32_t>{0});
+    EXPECT_EQ(mCoordinator->finish(consumer.request), ContextCacheCoordinatorStatus::kOk);
 }
 
 TEST_F(ContextCacheHybridCoordinatorTests, DecodeEndCheckpointUsesOneCaptureSyncAndBecomesReusable)
